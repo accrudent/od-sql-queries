@@ -1,167 +1,169 @@
-SET @start_date = '2024-12-01'; -- Inclusive
-SET @end_date = '2024-12-31'; -- Inclusive
+-- ===== Parameters ==========================================================
+SET @month_start    = '2026-02-01'; -- inclusive; the month being reported
+SET @month_end      = '2026-03-01'; -- exclusive; first day of the NEXT month
+SET @clinic_filter  = NULL;         -- NULL = all clinics, otherwise a clinicnum (the guarantor's clinic)
+SET @book_backdated = 1;            -- 1 = book backdated entries as ppa_* in the month they were entered (mirrors Hex prior-period adjustments)
+SET @ppa_start      = '2025-11-01'; -- entries made before this date are never treated as backdated (conversion / pre-snapshot data)
 
+-- Production report at the office level. Same columns as Hex's "PROD - Office Balances".
 SELECT
-    patsums.TranMonth,
-    patsums.ClinicNum,
-    clinic.description ClinicName,
-    SUM(patsums.rawproduction) RawProduction,
-    SUM(patsums.totwo) TotWo,
-    SUM(patsums.posadj) PosAdj,
-    SUM(patsums.negadj) NegAdj,
-    SUM(patsums.netproduction) NetProduction,
-    SUM(patsums.totinspaymt) TotInsPaymt,
-    SUM(patsums.patpaymts) PayPaymts,
-    SUM(patsums.netcollections) NetCollections,
-    SUM(patsums.totbalance) TotBalance,
-    SUM(patsums.ppowed) PPOwed
+    DATE_FORMAT(t.rpt_date, '%Y-%m') AS tran_month,
+    g.clinicnum AS location_id,
+    MAX(c.description) AS location_name,
+    ROUND(SUM(CASE WHEN t.tran_type = 'proc' THEN t.amount ELSE 0 END), 2) AS prod,
+
+    ROUND(SUM(CASE WHEN t.tran_type LIKE 'ucr_writeoff%' THEN t.amount ELSE 0 END), 2) AS ucr_writeoff,
+    ROUND(SUM(CASE WHEN t.tran_type = 'ins_adj' THEN t.amount ELSE 0 END), 2) AS ins_adj,
+    ROUND(SUM(CASE WHEN t.tran_type = 'discount_adj' THEN t.amount ELSE 0 END), 2) AS discount_adj,
+    ROUND(SUM(CASE WHEN t.tran_type = 'bd_adj' THEN t.amount ELSE 0 END), 2) AS bd_adj,
+    ROUND(SUM(CASE WHEN t.tran_type = 'payplan_adj' THEN t.amount ELSE 0 END), 2) AS payplan_adj,
+    ROUND(SUM(CASE WHEN t.tran_type = 'patrefund_prod_adj' THEN t.amount ELSE 0 END), 2) AS patrefund_prod_adj,
+    ROUND(SUM(CASE WHEN t.tran_type = 'insrefund_prod_adj' THEN t.amount ELSE 0 END), 2) AS insrefund_prod_adj,
+    ROUND(SUM(CASE WHEN t.tran_type = 'unknown_adj' THEN t.amount ELSE 0 END), 2) AS unknown_adj,
+    ROUND(SUM(CASE WHEN t.tran_type = 'ppa_prod_adj' THEN t.amount ELSE 0 END), 2) AS ppa_prod_adj,
+
+    ROUND(SUM(CASE WHEN t.category = 'prod' THEN t.amount ELSE 0 END), 2) AS net_prod,
+
+    ROUND(SUM(CASE WHEN t.tran_type = 'patrefund_coll_adj' THEN t.amount ELSE 0 END), 2) AS patrefund_coll_adj,
+    ROUND(SUM(CASE WHEN t.tran_type = 'insrefund_coll_adj' THEN t.amount ELSE 0 END), 2) AS insrefund_coll_adj,
+    ROUND(SUM(CASE WHEN t.tran_type = 'ppa_coll_adj' THEN t.amount ELSE 0 END), 2) AS ppa_coll_adj,
+
+    ROUND(SUM(CASE WHEN t.tran_type = 'ins_pay' THEN t.amount ELSE 0 END), 2) AS ins_pay,
+    ROUND(SUM(CASE WHEN t.tran_type = 'pat_pay' THEN t.amount ELSE 0 END), 2) AS pat_pay,
+
+    ROUND(SUM(CASE WHEN t.category = 'coll' THEN t.amount ELSE 0 END), 2) AS net_coll,
+
+    ROUND(SUM(t.amount), 2) AS change_in_bal
 FROM (
     SELECT
-        DATE_FORMAT(tranbyproc.trandate, '%Y-%m') TranMonth,
-        tranbyproc.clinicnum,
-        tranbyproc.patnum,
-        ROUND(SUM(CASE WHEN tranbyproc.trantype = 'Proc' OR tranbyproc.trantype = 'PPOffset' THEN tranbyproc.tranamount ELSE 0 END), 2) RawProduction,
-        ROUND(SUM(tranbyproc.woamount), 2) TotWo,
-        ROUND(SUM(CASE WHEN tranbyproc.trantype = 'Adj' AND tranbyproc.tranamount > 0 THEN tranbyproc.tranamount ELSE 0 END), 2) PosAdj,
-        ROUND(SUM(CASE WHEN tranbyproc.trantype = 'Adj' AND tranbyproc.tranamount < 0 THEN tranbyproc.tranamount ELSE 0 END), 2) NegAdj,
-        ROUND(SUM(CASE WHEN tranbyproc.trantype in ('Proc', 'PPOffset', 'Adj') THEN tranbyproc.tranamount ELSE 0 END) + tranbyproc.woamount, 2) NetProduction,
-        ROUND(SUM(CASE WHEN tranbyproc.trantype = 'ClaimProc' THEN tranbyproc.tranamount ELSE 0 END), 2) TotInsPaymt,
-        ROUND(SUM(CASE WHEN tranbyproc.trantype = 'PatPay' THEN tranbyproc.tranamount ELSE 0 END), 2) PatPaymts,
-        ROUND(SUM(CASE WHEN tranbyproc.trantype in ('ClaimProc', 'PatPay') THEN tranbyproc.tranamount ELSE 0 END), 2) NetCollections,
-        ROUND(SUM(tranbyproc.tranamount) + SUM(tranbyproc.woamount), 2) TotBalance,
-        ROUND(SUM(tranbyproc.payplanamount), 2) PPOwed
+        b.*,
+        (CASE WHEN b.is_ppa = 1 THEN b.entry_date ELSE b.eff_date END) AS rpt_date,
+        (CASE
+            WHEN b.is_ppa = 1 AND b.base_type IN ('ins_pay', 'pat_pay', 'insrefund_coll_adj', 'patrefund_coll_adj') THEN 'ppa_coll_adj'
+            WHEN b.is_ppa = 1 THEN 'ppa_prod_adj'
+            ELSE b.base_type
+        END) AS tran_type,
+        (CASE WHEN b.base_type IN ('ins_pay', 'pat_pay', 'insrefund_coll_adj', 'patrefund_coll_adj') THEN 'coll' ELSE 'prod' END) AS category
     FROM (
-        -- Complete procedures, not filtered by whether or not they've been paid.
-        SELECT 
-            'Proc' TranType, 
-            pl.procnum ProcNum, 
-            pl.patnum, 
-            pl.clinicnum,
-            pl.procdate TranDate, 
-            pl.procdate ProcDate, 
-            pl.procfee * (pl.unitqty + pl.baseunits) TranAmount, 
-            0 WoAmount,
-            0 PayPlanAmount
-        FROM 
-            procedurelog pl 
-        WHERE 
-            pl.procstatus = 2 -- This is an important assumption, we're only grabbing procedures of status 2, or that are complete
-            AND pl.procfee != 0 
-            AND (pl.procdate >= @start_date AND pl.procdate <= @end_date)
-        UNION ALL 
-        -- All procedures that have been billed out to insurance, either showing the total cost of the procedure (actual pay + writeoff) or estimates for both values. This is true even if the claim has been denied
-        SELECT 
-            'Claimproc' TranType, 
-            cp.procnum ProcNum, 
-            cp.patnum, 
-            cp.clinicnum,
-            cp.datecp TranDate, -- this is the date of the payment once it's been attached. I think that it's the date the claim was sent before that
-            cp.procdate ProcDate, -- this is the date that the procedure was completed
-            (
-                CASE WHEN cp.status != 0 AND (cp.datecp >= @start_date AND cp.datecp <= @end_date) THEN ( -- if the claim hasn't been received or it was received outside the query dates then 0. If the claim was received inside the query dates, and there's no payplan, then -inspayamt. If the claim was received inside the query dates and there is a payplan, then 0
-                    CASE WHEN cp.payplannum = 0 THEN - cp.inspayamt ELSE 0 END
-                ) ELSE 0 END
-            ) TranAmount, 
-            ( 
-                CASE WHEN cp.status != 0 AND (cp.datecp >= @start_date AND cp.datecp <= @end_date) THEN ( -- if the claim hasn't been received or it was received outside the query dates then 0. If the claim was received inside the query dates, and there's no payplan, then -writeoff. If the claim was received inside the query dates and there is a payplan, then 0
-                    CASE WHEN cp.payplannum = 0 THEN - cp.writeoff ELSE 0 END
-                ) ELSE 0 END
-            ) WoAmount,
-            0 PayPlanAmount
-        FROM 
-            claimproc cp 
-            LEFT JOIN procedurelog p ON cp.procnum = p.procnum -- this is just here to filter for complete procedures
-        WHERE -- all claimprocs that are not received, received, supplemental, claimcap, capcomplete AND payments by total (no procnum) OR the procedure is complete. This is important, because it's not including estimates.
-            cp.status IN (0, 1, 4, 5, 7) 
-            AND ( cp.procnum = 0 OR p.procstatus = 2) 
-            AND cp.procdate <= @end_date -- only grabbing claims for procedures that took place before the queried time period
-        HAVING 
-            tranamount != 0 
-            OR woamount != 0
-        UNION ALL 
-        -- All adjustments, pretty standard. These are negative generally speaking, which means we're lowering the amount that we're charging the patient
-        SELECT 
-            'Adj' TranType, 
-            a.procnum ProcNum, 
-            a.patnum, 
-            a.clinicnum,
-            a.procdate TranDate, 
-            a.procdate ProcDate,
-            a.adjamt TranAmount, 
-            0 WoAmount,
-            0 PayPlanAmount
-        FROM 
-            adjustment a 
-        WHERE 
-            a.adjamt != 0
-            AND (a.procdate >= @start_date AND a.procdate <= @end_date)
-        UNION ALL 
-        -- This is here to offset the full charge of the patient plan on the ledger
-        SELECT 
-            'PPOffset' TranType, 
-            pp.payplannum PriKey, 
-            pp.patnum, 
-            p.clinicnum,
-            pp.payplandate TranDate, 
-            pp.payplandate ProcDate,
-            - pp.completedamt TranAmount, 
-            0 WoAmount, 
-            0 PayPlanAmount
-        FROM 
-            payplan pp 
-            LEFT JOIN patient p on pp.patnum = p.patnum -- Just here to get the clinic
-        WHERE 
-            pp.completedamt != 0
-            AND (pp.payplandate >= @start_date AND pp.payplandate <= @end_date)
-        UNION ALL 
-        -- Total amount we will ever bill for all open patient plans (existing payments will be subtracted). After offsetting payments, this will be a separate field that is added onto the patient pay total
-        SELECT 
-            'PPTotal' TranType, 
-            pp.payplannum PriKey, 
-            pp.patnum, 
-            p.clinicnum,
-            pp.payplandate TranDate, 
-            pp.payplandate ProcDate,
-            0 TranAmount,
-            0 WoAmount,
-            pp.completedamt PayPlanAmount
-        FROM 
-            payplan pp 
-            LEFT JOIN patient p on pp.patnum = p.patnum -- Just here to get the clinic
-        WHERE 
-            pp.completedamt != 0 AND isclosed = 0 -- filter by real payplans that are not closed (meaning we can still expect some money)
-            AND (pp.payplandate >= @start_date AND pp.payplandate <= @end_date)
-        UNION ALL 
-        -- each payment after it's already split. The payment cost is either listed as tranamount or payplanamount based on if it's a payplan
-        SELECT 
-            'PatPay' TranType, 
-            ps.splitnum PriKey, 
-            ps.patnum, 
-            ps.clinicnum,
-            ps.datepay TranDate, 
-            ps.procdate ProcDate,
-            ( -- the negative paysplit amount is put into TranAmount if there is no payplan
-            CASE WHEN ps.payplannum = 0 THEN - ps.splitamt ELSE 0 END
-            ) TranAmount, 
-            0 WoAmount,
-            ( -- the negative paysplit amount is put into PayPlanAmount if there is an open payplan
-            CASE WHEN ps.payplannum != 0 THEN - ps.splitamt ELSE 0 END
-            ) PayPlanAmount
-        FROM 
-            paysplit ps 
-            LEFT JOIN payplan pp ON ps.payplannum = pp.payplannum -- Just here to filter for open payplans
-            LEFT JOIN payment p ON ps.paynum = p.paynum
-        WHERE 
-            ps.splitamt != 0 AND (ps.datepay >= @start_date AND ps.datepay <= @end_date) AND (ps.payplannum = 0 OR (ps.payplannum != 0 AND pp.isclosed = 0))
-            -- AND (p.dateentry >= @start_date AND p.dateentry <= @end_date)
-    ) tranbyproc
-    GROUP BY
-        DATE_FORMAT(tranbyproc.trandate, '%Y-%m'),
-        tranbyproc.clinicnum,
-        tranbyproc.patnum
-) patsums
-LEFT JOIN clinic on patsums.clinicnum = clinic.clinicnum
+        SELECT
+            l.*,
+            (CASE
+                WHEN @book_backdated = 1 AND l.entry_date >= @ppa_start AND l.entry_date > LAST_DAY(l.eff_date) THEN 1
+                ELSE 0
+            END) AS is_ppa
+        FROM (
+            -- Completed procedures (production at the office fee)
+            SELECT
+                'procedurelog' AS tran_source,
+                pl.procnum AS tran_id,
+                pl.patnum,
+                pl.procnum AS proc_num,
+                NULL AS custom_type,
+                pl.procdate AS proc_date,
+                pl.procdate AS tran_date,
+                pl.procdate AS eff_date,
+                pl.dateentryc AS entry_date,
+                'proc' AS base_type,
+                ROUND(pl.procfee * (pl.unitqty + pl.baseunits), 2) AS amount
+            FROM procedurelog pl
+            WHERE pl.procstatus = 2 -- complete
+                AND pl.procfee != 0
+                AND pl.procdate < @month_end AND (pl.procdate >= @month_start OR pl.dateentryc >= @month_start)
+            UNION ALL
+            -- Insurance write-offs. Booked on the DATE OF SERVICE (like Hex), whether the claim has been paid yet or not.
+            -- Status 0 (not received) is the estimated write-off (ucr_writeoff_est), everything else is the actual one.
+            SELECT
+                'claimproc_wo' AS tran_source,
+                cp.claimprocnum AS tran_id,
+                cp.patnum,
+                cp.procnum AS proc_num,
+                NULL AS custom_type,
+                cp.procdate AS proc_date,
+                cp.datecp AS tran_date,
+                cp.procdate AS eff_date,
+                (CASE WHEN cp.procnum = 0 THEN cp.dateentry ELSE pl.dateentryc END) AS entry_date,
+                (CASE WHEN cp.status = 0 THEN 'ucr_writeoff_est' ELSE 'ucr_writeoff' END) AS base_type,
+                - cp.writeoff AS amount
+            FROM claimproc cp
+                LEFT JOIN procedurelog pl ON cp.procnum = pl.procnum
+            WHERE cp.status IN (0, 1, 4, 5, 7) -- not received, received, supplemental, cap claim, cap complete
+                AND (cp.status != 0 OR cp.claimnum != 0) -- a not-received row only counts once it is on a claim
+                AND (cp.procnum = 0 OR pl.procstatus = 2) -- payments by total, or the procedure is complete
+                AND cp.writeoff != 0
+                AND cp.procdate < @month_end AND (cp.procdate >= @month_start OR (CASE WHEN cp.procnum = 0 THEN cp.dateentry ELSE pl.dateentryc END) >= @month_start)
+            UNION ALL
+            -- Insurance payments, booked on the payment date. Negative payments (takebacks) are insurance refunds.
+            SELECT
+                'claimproc_pay' AS tran_source,
+                cp.claimprocnum AS tran_id,
+                cp.patnum,
+                cp.procnum AS proc_num,
+                NULL AS custom_type,
+                cp.procdate AS proc_date,
+                cp.datecp AS tran_date,
+                cp.datecp AS eff_date,
+                cp.dateentry AS entry_date,
+                (CASE WHEN cp.inspayamt > 0 THEN 'ins_pay' ELSE 'insrefund_coll_adj' END) AS base_type,
+                - cp.inspayamt AS amount
+            FROM claimproc cp
+                LEFT JOIN procedurelog pl ON cp.procnum = pl.procnum
+            WHERE cp.status IN (1, 4, 5, 7) -- received, supplemental, cap claim, cap complete
+                AND (cp.procnum = 0 OR pl.procstatus = 2)
+                AND cp.inspayamt != 0
+                AND cp.datecp < @month_end AND (cp.datecp >= @month_start OR cp.dateentry >= @month_start)
+            UNION ALL
+            -- Adjustments, classified by the adjustment type's name (see adjustment_types.sql to review the mapping)
+            SELECT
+                'adjustment' AS tran_source,
+                a.adjnum AS tran_id,
+                a.patnum,
+                a.procnum AS proc_num,
+                d.itemname AS custom_type,
+                a.procdate AS proc_date,
+                a.adjdate AS tran_date,
+                a.adjdate AS eff_date,
+                a.dateentry AS entry_date,
+                CASE
+                    WHEN LOWER(d.itemname) LIKE '%disc%' THEN 'discount_adj'
+                    WHEN LOWER(d.itemname) LIKE '%bad debt%' OR LOWER(d.itemname) LIKE '%baddebt%' THEN 'bd_adj'
+                    WHEN LOWER(d.itemname) LIKE '%refund%' AND LOWER(d.itemname) LIKE '%ins%' THEN 'insrefund_prod_adj'
+                    WHEN LOWER(d.itemname) LIKE '%refund%' THEN 'patrefund_prod_adj'
+                    WHEN LOWER(d.itemname) LIKE '%contract%' OR LOWER(d.itemname) LIKE '%ppo%' THEN 'ins_adj'
+                    WHEN LOWER(d.itemname) LIKE '%pay%plan%' OR LOWER(d.itemname) LIKE '%finance%' THEN 'payplan_adj'
+                    ELSE 'unknown_adj'
+                END AS base_type,
+                a.adjamt AS amount
+            FROM adjustment a
+                LEFT JOIN definition d ON a.adjtype = d.defnum
+            WHERE a.adjamt != 0
+                AND a.adjdate < @month_end AND (a.adjdate >= @month_start OR a.dateentry >= @month_start)
+            UNION ALL
+            -- Patient payments (one row per split). Negative splits are patient refunds.
+            SELECT
+                'paysplit' AS tran_source,
+                ps.splitnum AS tran_id,
+                ps.patnum,
+                ps.procnum AS proc_num,
+                NULL AS custom_type,
+                ps.procdate AS proc_date,
+                ps.datepay AS tran_date,
+                ps.datepay AS eff_date,
+                ps.dateentry AS entry_date,
+                (CASE WHEN ps.splitamt > 0 THEN 'pat_pay' ELSE 'patrefund_coll_adj' END) AS base_type,
+                - ps.splitamt AS amount
+            FROM paysplit ps
+            WHERE ps.splitamt != 0
+                AND ps.datepay < @month_end AND (ps.datepay >= @month_start OR ps.dateentry >= @month_start)
+        ) l
+    ) b
+) t
+    LEFT JOIN patient p ON t.patnum = p.patnum
+    LEFT JOIN patient g ON g.patnum = COALESCE(p.guarantor, t.patnum)
+    LEFT JOIN clinic c ON c.clinicnum = g.clinicnum
+WHERE t.rpt_date >= @month_start
+    AND t.rpt_date < @month_end
+    AND (@clinic_filter IS NULL OR g.clinicnum = @clinic_filter)
 GROUP BY
-    patsums.TranMonth,
-    patsums.clinicnum,
-    clinic.description
+    DATE_FORMAT(t.rpt_date, '%Y-%m'),
+    g.clinicnum
+ORDER BY g.clinicnum, tran_month;
